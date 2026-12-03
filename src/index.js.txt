@@ -1,0 +1,291 @@
+/**
+ * Cloudflare Worker Contact API + Static Asset Fallback
+ * Route: POST /api/contact
+ *
+ * Supported Free Notification Secrets (configure one or more):
+ *  1) Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
+ *  2) Discord:  DISCORD_WEBHOOK_URL
+ *  3) Email:    RESEND_API_KEY + CONTACT_TO_EMAIL (+ optional CONTACT_FROM_EMAIL)
+ */
+
+const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_REQUESTS_PER_WINDOW = 3;
+const MAX_BODY_BYTES = 10_000;
+const ipHits = new Map();
+
+function jsonResponse(payload, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders
+    }
+  });
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function isRateLimited(ip) {
+  const now = Date.now();
+  const recent = (ipHits.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+
+  if (recent.length >= MAX_REQUESTS_PER_WINDOW) {
+    ipHits.set(ip, recent);
+    return true;
+  }
+
+  recent.push(now);
+  ipHits.set(ip, recent);
+
+  // Prevent unbounded growth inside long-lived isolates
+  if (ipHits.size > 500) {
+    for (const [key, timestamps] of ipHits.entries()) {
+      if (timestamps.every((ts) => now - ts >= RATE_WINDOW_MS)) {
+        ipHits.delete(key);
+      }
+    }
+  }
+
+  return false;
+}
+
+function validateSubmission(data) {
+  const name = String(data?.name ?? "").trim();
+  const email = String(data?.email ?? "").trim();
+  const subject = String(data?.subject ?? "").trim();
+  const message = String(data?.message ?? "").trim();
+  const honeypot = String(data?.website ?? "").trim();
+
+  if (honeypot.length > 0) {
+    return { spam: true };
+  }
+
+  if (name.length < 2 || name.length > 100) {
+    return { error: "Name must be between 2 and 100 characters." };
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160) {
+    return { error: "Please provide a valid email address." };
+  }
+  if (subject.length < 3 || subject.length > 150) {
+    return { error: "Subject must be between 3 and 150 characters." };
+  }
+  if (message.length < 10 || message.length > 3000) {
+    return { error: "Message must be between 10 and 3000 characters." };
+  }
+
+  return { valid: true, fields: { name, email, subject, message } };
+}
+
+async function sendTelegram(env, { name, email, subject, message }, meta) {
+  const text = [
+    "New Portfolio Contact Message",
+    "------------------------------",
+    `Name: ${name}`,
+    `Email: ${email}`,
+    `Subject: ${subject}`,
+    `From: ${meta.country} (${meta.ip})`,
+    "",
+    message
+  ].join("\n");
+
+  const res = await fetch(
+    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text
+      })
+    }
+  );
+
+  if (!res.ok) {
+    throw new Error(`Telegram error: ${res.status}`);
+  }
+}
+
+async function sendDiscord(env, { name, email, subject, message }, meta) {
+  const res = await fetch(env.DISCORD_WEBHOOK_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "Portfolio Notifier",
+      embeds: [
+        {
+          title: `New Message: ${subject}`,
+          color: 0x06b6d4,
+          fields: [
+            { name: "Name", value: name, inline: true },
+            { name: "Email", value: email, inline: true },
+            { name: "Location", value: meta.country, inline: true },
+            { name: "Message", value: message.slice(0, 1024) }
+          ],
+          timestamp: new Date().toISOString()
+        }
+      ]
+    })
+  });
+
+  if (!res.ok) {
+    throw new Error(`Discord error: ${res.status}`);
+  }
+}
+
+async function sendResendEmail(env, { name, email, subject, message }, meta) {
+  const fromAddress =
+    env.CONTACT_FROM_EMAIL || "Portfolio Contact <onboarding@resend.dev>";
+
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.RESEND_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      from: fromAddress,
+      to: [env.CONTACT_TO_EMAIL],
+      reply_to: email,
+      subject: `[Portfolio] ${subject}`,
+      text: `Name: ${name}\nEmail: ${email}\nCountry: ${meta.country}\n\n${message}`,
+      html: `
+        <h2>New Portfolio Message</h2>
+        <p><strong>Name:</strong> ${escapeHtml(name)}</p>
+        <p><strong>Email:</strong> ${escapeHtml(email)}</p>
+        <p><strong>Country:</strong> ${escapeHtml(meta.country)}</p>
+        <hr />
+        <p style="white-space:pre-wrap;">${escapeHtml(message)}</p>
+      `
+    })
+  });
+
+  if (!res.ok) {
+    throw new Error(`Resend error: ${res.status}`);
+  }
+}
+
+async function handleContact(request, env) {
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: { Allow: "POST, OPTIONS" }
+    });
+  }
+
+  if (request.method !== "POST") {
+    return jsonResponse(
+      { ok: false, error: "Method not allowed. Use POST." },
+      405,
+      { Allow: "POST, OPTIONS" }
+    );
+  }
+
+  // Block cross-site form abuse when Origin header is present
+  const origin = request.headers.get("Origin");
+  const requestOrigin = new URL(request.url).origin;
+  if (origin && origin !== requestOrigin) {
+    return jsonResponse({ ok: false, error: "Forbidden origin." }, 403);
+  }
+
+  const ip = request.headers.get("CF-Connecting-IP") || "local";
+  if (isRateLimited(ip)) {
+    return jsonResponse(
+      { ok: false, error: "Too many messages sent. Please wait 10 minutes." },
+      429
+    );
+  }
+
+  const rawBody = await request.text();
+  if (rawBody.length > MAX_BODY_BYTES) {
+    return jsonResponse({ ok: false, error: "Payload too large." }, 413);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid JSON payload." }, 400);
+  }
+
+  const result = validateSubmission(parsed);
+
+  // Pretend success for spam bots that filled the hidden honeypot field
+  if (result.spam) {
+    return jsonResponse({ ok: true, message: "Message sent! I will reply soon." }, 200);
+  }
+
+  if (result.error) {
+    return jsonResponse({ ok: false, error: result.error }, 400);
+  }
+
+  const meta = {
+    ip,
+    country: request.cf?.country || "Unknown"
+  };
+
+  // Dispatch to every free notification channel configured in Worker secrets
+  const deliveries = [];
+  if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
+    deliveries.push(sendTelegram(env, result.fields, meta));
+  }
+  if (env.DISCORD_WEBHOOK_URL) {
+    deliveries.push(sendDiscord(env, result.fields, meta));
+  }
+  if (env.RESEND_API_KEY && env.CONTACT_TO_EMAIL) {
+    deliveries.push(sendResendEmail(env, result.fields, meta));
+  }
+
+  if (deliveries.length === 0) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: "Server notification channel is not configured yet."
+      },
+      500
+    );
+  }
+
+  const outcomes = await Promise.allSettled(deliveries);
+  const succeeded = outcomes.some((item) => item.status === "fulfilled");
+
+  if (!succeeded) {
+    console.error("Notification delivery failed:", outcomes);
+    return jsonResponse(
+      {
+        ok: false,
+        error: "Could not deliver message right now. Please use the direct email."
+      },
+      502
+    );
+  }
+
+  return jsonResponse({
+    ok: true,
+    message: "Message sent! I will reply soon."
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/api/contact") {
+      return handleContact(request, env);
+    }
+
+    if (url.pathname.startsWith("/api/")) {
+      return jsonResponse({ ok: false, error: "API route not found." }, 404);
+    }
+
+    // Serve static files from ./public via the ASSETS binding
+    return env.ASSETS.fetch(request);
+  }
+};

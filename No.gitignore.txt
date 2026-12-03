@@ -1,0 +1,9 @@
+my-portfolio/
+├── .gitignore
+├── wrangler.jsonc
+├── src/
+│   └── index.js
+└── public/
+    ├── index.html
+    ├── styles.css
+    └── script.js
